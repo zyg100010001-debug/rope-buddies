@@ -476,7 +476,7 @@ const LEVELS = [
     laser: [1.0, 1.4],
     hints: [
       { x: 7, y: 13, t: '风扇会把人吹起来' },
-      { x: 7, y: 14.2, t: '吹不够高？站到伙伴头上一起飞！' },
+      { x: 7, y: 14.2, t: '吹不够高？站到伙伴头上，等他飘到最高点再跳！' },
       { x: 15, y: 6.8, t: '上去的人往前走，把伙伴拉上来' },
       { x: 15, y: 8, t: '挂在墙边：按住抓牢再跳 = 蹬墙跳' },
       { x: 29, y: 11, t: '踩住压力板，闸门打开，风才吹得上来' },
@@ -950,7 +950,7 @@ function makePlayer(id) {
     color: id === 0 ? '#ff5d5d' : '#4da3ff',
     dark: id === 0 ? '#8e2a35' : '#1f4f8f',
     onGround: false, onSolid: false, wallL: false, wallR: false,
-    standOn: null, carry: 0, lastDx: 0, lastDy: 0,
+    standOn: null, carry: 0, carryY: 0, lastDx: 0, lastDy: 0,
     grip: false, pulling: false, face: id === 0 ? 1 : -1,
     coyote: 0, jumpBuf: 0, jumping: false, squash: 0, dead: false,
     onIce: false, wallRock: false, belt: 0, onSw: false,
@@ -1006,7 +1006,7 @@ function loadLevel(i) {
 function placePlayer(p, x, y) {
   Object.assign(p, {
     x, y, sx: x, sy: y, vx: 0, vy: 0, grip: false, jumping: false, standOn: null,
-    carry: 0, lastDx: 0, lastDy: 0, coyote: 0, jumpBuf: 0, squash: 0, dead: false,
+    carry: 0, carryY: 0, lastDx: 0, lastDy: 0, coyote: 0, jumpBuf: 0, squash: 0, dead: false,
     onGround: false, onSolid: false, belt: 0, onSw: false,
   });
 }
@@ -1143,8 +1143,15 @@ function moveY(p, dy) {
   } else {
     const ty = Math.floor(p.y / T);
     for (let tx = x0; tx <= x1; tx++) if (solid(tx, ty, p)) { p.y = (ty + 1) * T; p.vy = 0; break; }
+    // 往上走时把头上的伙伴一起顶上去（伙伴被天花板挡住，自己也停下）
+    const q = other(p), prevTop = prevBottom - p.h;
+    if (!pushing && !q.dead && overlapX(p, q, 3) && q.y + q.h > p.y && q.y + q.h <= prevTop + 1.5) {
+      const qy = q.y; pushing = true; moveY(q, p.y - (q.y + q.h)); pushing = false; q.carryY += q.y - qy;
+      if (q.y + q.h > p.y) { p.y = q.y + q.h; p.vy = 0; }
+    }
   }
 }
+let pushing = false;
 
 // 被绳子拉进墙里时，推到最近的空位
 function pushOut(p) {
@@ -1234,7 +1241,9 @@ function controlPlayer(p, dt) {
   }
 
   // 跳跃（含土狼时间和按键缓冲）
-  p.coyote = p.onGround ? 0.09 : Math.max(0, p.coyote - dt);
+  // 伙伴正在跳（脚下悬空、没抓墙、刚才也不在风里）时不能借他的头起跳，防止叠跳飞太高
+  const sq = p.standOn, firm = !sq || p.onSolid || sq.onGround || sq.grip || sq.windT < 0.5;
+  p.coyote = p.onGround && firm ? 0.09 : Math.max(0, p.coyote - dt);
   if (p.jumpBuf > 0 && p.coyote > 0) {
     p.vy = -PHYS.jump; p.jumpBuf = 0; p.coyote = 0; p.jumping = true;
     p.squash = -0.25; SFX.jump();
@@ -1242,7 +1251,8 @@ function controlPlayer(p, dt) {
   if (p.jumping && !keys[c.jump] && p.vy < -150) { p.vy *= 0.5; p.jumping = false; }
   if (p.vy >= 0) p.jumping = false;
   p.vy = Math.min(p.vy + PHYS.gravity * dt, PHYS.maxFall);
-  if (inWind(p)) { p.vy = Math.max(p.vy - PHYS.windAcc * dt, -PHYS.windMax); p.jumping = false; }
+  if (inWind(p)) { p.vy = Math.max(p.vy - PHYS.windAcc * dt, -PHYS.windMax); p.jumping = false; p.windT = 0; }
+  else p.windT = (p.windT ?? 9) + dt;
 }
 
 // ---------------------------------------------------------------------
@@ -1389,12 +1399,11 @@ function step(dt) {
   G.time += dt;
   const ps = G.players;
   for (const p of ps) {
-    p.sx = p.x; p.sy = p.y; p.carry = 0;
+    p.sx = p.x; p.sy = p.y; p.carry = 0; p.carryY = 0;
     // 站在伙伴头上时跟着走
     if (p.standOn && !p.grip) {
       p.carry = p.standOn.lastDx;
       moveX(p, p.carry);
-      if (p.standOn.lastDy < 0) moveY(p, p.standOn.lastDy);
     }
     // 传送带
     if (p.belt && !p.grip) { const d = p.belt * PHYS.belt * dt; const x = p.x; moveX(p, d); p.carry += p.x - x; }
@@ -1406,7 +1415,7 @@ function step(dt) {
   for (const p of ps) {
     p.lastDx = p.x - p.sx; p.lastDy = p.y - p.sy;
     p.vx = (p.x - p.sx - p.carry) / dt;
-    p.vy = p.grip ? 0 : (p.y - p.sy) / dt;
+    p.vy = p.grip ? 0 : (p.y - p.sy - p.carryY) / dt;
     updateContacts(p);
     if (p.onGround && p.vy > 0) p.vy = 0;
     p.squash = approach(p.squash, 0, dt * 2.2);
